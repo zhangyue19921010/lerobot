@@ -29,6 +29,29 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class FrameSelectionConfig:
+    """Select training samples without removing frames from the observation history."""
+
+    # Union of (original episode index, inclusive start, exclusive stop) frame ranges.
+    ranges: list[tuple[int, int, int]] | None = None
+    # Intersect the ranges with the boolean intervention column from DAgger rollouts.
+    intervention_only: bool = False
+    # Always check the prediction anchor. By default, also check every non-padded action.
+    mode: Literal["anchor", "actions"] = "actions"
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("anchor", "actions"):
+            raise ValueError("frame_selection.mode must be 'anchor' or 'actions'.")
+        if self.ranges is None and not self.intervention_only:
+            raise ValueError("frame_selection requires ranges or intervention_only=true.")
+        if self.ranges == []:
+            raise ValueError("frame_selection.ranges must not be empty.")
+        for episode, start, stop in self.ranges or []:
+            if episode < 0 or not 0 <= start < stop:
+                raise ValueError(f"Invalid frame_selection range {(episode, start, stop)}.")
+
+
+@dataclass
 class DatasetConfig:
     # You may provide a list of datasets here. `train.py` creates them all and concatenates them. Note: only data
     # keys common between the datasets are kept. Each dataset gets and additional transform that inserts the
@@ -87,11 +110,15 @@ class DatasetConfig:
     # Storage connection options (string keys and values) for Lance dataset backends.
     # Configs are logged and saved; credential-like entries are removed in __post_init__.
     storage_options: dict[str, str] | None = None
+    # Applied only to training anchors, after episode selection and the train/eval split.
+    frame_selection: FrameSelectionConfig | None = None
 
     def __post_init__(self) -> None:
         if self.repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {self.repo_type!r}")
         validate_dataset_subfolder(self.subfolder)
+        if self.streaming and self.frame_selection is not None:
+            raise ValueError("dataset.frame_selection requires a map-style dataset (streaming=false).")
         if self.streaming and self.storage_options is not None:
             raise ValueError("dataset.storage_options is not supported with dataset.streaming=true.")
         if self.storage_options and any(key.lower() == "revision" for key in self.storage_options):

@@ -395,8 +395,13 @@ class Flux3Config(PreTrainedConfig):
         return (
             list(range(-self.n_obs_steps, self.chunk_size))
             if self.conditioning == "history"
-            else list(range(self.chunk_size))
+            else self.action_target_delta_indices
         )
+
+    @property
+    def action_target_delta_indices(self) -> list[int]:
+        """History commands provide context. Only the predicted chunk contributes action targets."""
+        return list(range(self.chunk_size))
 
     @property
     def reward_delta_indices(self) -> None:

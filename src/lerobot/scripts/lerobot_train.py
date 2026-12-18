@@ -68,6 +68,7 @@ from lerobot.datasets import (
     StreamingLeRobotDataset,
     compute_sampler_state,
     make_train_eval_datasets,
+    resolve_frame_masks,
 )
 from lerobot.distributed import (
     ParallelDims,
@@ -353,6 +354,7 @@ def make_dataloaders(
         # BatchSamplerShard without needing a `generator` attribute to synchronize an RNG, and
         # resume is sample-exact.
         shuffle = False
+        selection = getattr(cfg.dataset, "frame_selection", None)
         sampler = EpisodeAwareSampler(
             dataset.meta.episodes["dataset_from_index"],
             dataset.meta.episodes["dataset_to_index"],
@@ -362,7 +364,14 @@ def make_dataloaders(
             shuffle=True,
             seed=cfg.seed if cfg.seed is not None else 0,
             absolute_to_relative_idx=dataset.absolute_to_relative_idx,
+            frame_masks=resolve_frame_masks(
+                dataset, selection, cfg.rename_map, getattr(active_cfg, "action_target_delta_indices", None)
+            )
+            if selection
+            else None,
         )
+        if selection and is_main_process():
+            logging.info("Frame selection retained %d training samples per epoch.", len(sampler))
         if cfg.resume and step > 0:
             if cfg.checkpoint_path is None:
                 raise ValueError(
@@ -721,6 +730,7 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     dataloader, eval_dataloader = make_dataloaders(cfg, dataset, eval_dataset, step, parallel_dims)
     train_sampler = dataloader.sampler  # accelerator.prepare reuses this sampler object
+    samples_per_epoch = len(train_sampler) if cfg.dataset.frame_selection is not None else dataset.num_frames
 
     # --- prepare & resume phase 2 ---------------------------------------------------------------
     # The FSDP wrap-unit class names resolve right before prepare: user override, else the
@@ -822,7 +832,7 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     train_tracker = MetricsTracker(
         cfg.batch_size,
-        dataset.num_frames,
+        samples_per_epoch,
         dataset.num_episodes,
         train_metrics,
         initial_step=step,
@@ -998,7 +1008,7 @@ def train(cfg: TrainPipelineConfig) -> None:
                 }
                 eval_tracker = MetricsTracker(
                     cfg.batch_size,
-                    dataset.num_frames,
+                    samples_per_epoch,
                     dataset.num_episodes,
                     eval_metrics,
                     initial_step=step,

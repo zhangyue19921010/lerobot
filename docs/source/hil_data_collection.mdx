@@ -186,6 +186,35 @@ If using a USB foot pedal (PCsensor FootSwitch), ensure access:
 sudo setfacl -m u:$USER:rw /dev/input/by-id/usb-PCsensor_FootSwitch-event-kbd
 ```
 
+### Fine-tune on corrections only
+
+If you recorded autonomous segments, you can train directly on the rollout dataset and skip the merge in steps 3–4.
+Keep the `intervention` column and use the timestamped dataset name from step 2.
+
+```bash
+lerobot-train \
+    --dataset.repo_id=${HF_USER}/rollout_hil_dataset_YYYYMMDD_HHMMSS \
+    --dataset.frame_selection.intervention_only=true \
+    --policy.path=outputs/pretrain/checkpoints/last/pretrained_model \
+    --policy.repo_id=${HF_USER}/act_hil_corrections \
+    --output_dir=outputs/hil_corrections
+```
+
+The default `actions` mode requires the prediction start and every real action target to be selected.
+If a human controls frames 8 through 13 and autonomous control resumes at 14, a policy predicting
+offsets `[0, 1, 2, 3]` can start at 8, 9 or 10. Its observation history can still include frame 7.
+Padding beyond the episode boundary is ignored, and at least one action must be real.
+A handoff does not create padding, so ACT's default 100-step chunk cannot fit a 20-step intervention followed by autonomous control.
+With `--dataset.frame_selection.mode=anchor`, only the start is checked. **This can include autonomous actions in the training targets.**
+
+To select intervals, pass `--dataset.frame_selection.ranges='[[3,8,14],[5,20,40]]'`.
+Each triple gives the original episode index, first frame and exclusive end frame, all zero-based.
+Ranges are combined without duplicates. Adding `intervention_only=true` keeps only human-controlled frames within them.
+
+Selection applies to map-style training after episode filtering and the train/eval split.
+It leaves the files, normalization statistics and validation samples unchanged.
+Ranges work with any map-style reader. Intervention filtering requires the default LeRobot Parquet format and a boolean `intervention` column.
+
 ### Step 3: Merge the Datasets
 
 `lerobot-rollout` adds a timestamp to the dataset name, so the HIL dataset from step 2 is saved as `your-username/rollout_hil_dataset_YYYYMMDD_HHMMSS`. Use that full name below.
