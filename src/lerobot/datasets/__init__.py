@@ -75,7 +75,7 @@ from .multi_dataset import MultiLeRobotDataset
 from .pipeline_features import aggregate_pipeline_dataset_features, create_initial_features
 from .pyav_utils import check_video_encoder_parameters_pyav, detect_available_encoders_pyav
 from .recipe import TrainingRecipe, render_message_turns, resolve_recipe_override
-from .sampler import EpisodeAwareSampler, compute_sampler_state, resolve_frame_masks
+from .sampler import EpisodeAwareSampler, compute_sampler_state
 from .scores import (
     ScoreWriter,
     add_scores,
@@ -203,7 +203,6 @@ __all__ = [
     "render_sample",
     "resolve_delta_timestamps",
     "resolve_episode_indices",
-    "resolve_frame_masks",
     "resolve_recipe_override",
     "safe_stop_image_writer",
     "sample_indices",

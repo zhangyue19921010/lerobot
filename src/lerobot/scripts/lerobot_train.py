@@ -68,7 +68,6 @@ from lerobot.datasets import (
     StreamingLeRobotDataset,
     compute_sampler_state,
     make_train_eval_datasets,
-    resolve_frame_masks,
 )
 from lerobot.distributed import (
     ParallelDims,
@@ -354,24 +353,7 @@ def make_dataloaders(
         # BatchSamplerShard without needing a `generator` attribute to synchronize an RNG, and
         # resume is sample-exact.
         shuffle = False
-        selection = getattr(cfg.dataset, "frame_selection", None)
-        sampler = EpisodeAwareSampler(
-            dataset.meta.episodes["dataset_from_index"],
-            dataset.meta.episodes["dataset_to_index"],
-            episode_indices_to_use=dataset.episodes,
-            drop_n_first_frames=getattr(active_cfg, "drop_n_first_frames", 0),
-            drop_n_last_frames=getattr(active_cfg, "drop_n_last_frames", 0),
-            shuffle=True,
-            seed=cfg.seed if cfg.seed is not None else 0,
-            absolute_to_relative_idx=dataset.absolute_to_relative_idx,
-            frame_masks=resolve_frame_masks(
-                dataset, selection, cfg.rename_map, getattr(active_cfg, "action_target_delta_indices", None)
-            )
-            if selection
-            else None,
-        )
-        if selection and is_main_process():
-            logging.info("Frame selection retained %d training samples per epoch.", len(sampler))
+        sampler = EpisodeAwareSampler.for_training(dataset, cfg)
         if cfg.resume and step > 0:
             if cfg.checkpoint_path is None:
                 raise ValueError(
@@ -794,6 +776,8 @@ def train(cfg: TrainPipelineConfig) -> None:
         logging.info(f"{cfg.steps=} ({format_big_number(cfg.steps)})")
         logging.info(f"{dataset.num_frames=} ({format_big_number(dataset.num_frames)})")
         logging.info(f"{dataset.num_episodes=}")
+        if cfg.dataset.frame_selection is not None:
+            logging.info("Frame selection retained %d training samples per epoch.", samples_per_epoch)
         logging.info(
             f"Effective batch size: {cfg.batch_size} x {parallel_dims.dp_world_size} dp workers "
             f"x {cfg.accelerator.gradient_accumulation.steps} grad accum = {effective_batch_size} "

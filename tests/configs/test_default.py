@@ -17,12 +17,43 @@ import logging
 import draccus
 import pytest
 
-from lerobot.configs.default import DatasetConfig
+from lerobot.configs.default import DatasetConfig, FrameSelectionConfig
 from lerobot.configs.train import TRAIN_CONFIG_NAME, TrainPipelineConfig
 
 
 def test_dataset_config_valid():
     DatasetConfig(repo_id="user/repo", episodes=[0, 1, 2])
+
+
+def test_frame_selection_checkpoint_compatibility(tmp_path):
+    config = TrainPipelineConfig(dataset=DatasetConfig(repo_id="test/data"))
+    assert "frame_selection" not in config.to_dict()["dataset"]
+
+    config.dataset = draccus.parse(
+        DatasetConfig,
+        args=[
+            "--repo_id=test/data",
+            "--frame_selection.ranges=[[3,8,14]]",
+            "--frame_selection.intervention_only=true",
+        ],
+    )
+    config.save_pretrained(tmp_path)
+    restored = TrainPipelineConfig.from_pretrained(tmp_path)
+    assert restored.dataset.frame_selection == FrameSelectionConfig(
+        ranges=[(3, 8, 14)], intervention_only=True
+    )
+
+
+@pytest.mark.parametrize("ranges", [None, [], [(-1, 0, 1)], [(1, -1, 1)], [(1, 2, 2)], [(1, 4, 2)]])
+def test_invalid_frame_selection(ranges):
+    with pytest.raises(ValueError, match="frame_selection"):
+        FrameSelectionConfig(ranges=ranges)
+
+
+def test_streaming_rejects_frame_selection():
+    selection = FrameSelectionConfig(intervention_only=True)
+    with pytest.raises(ValueError, match="frame_selection"):
+        DatasetConfig(repo_id="test/data", streaming=True, frame_selection=selection)
 
 
 def test_dataset_config_negative_episodes():

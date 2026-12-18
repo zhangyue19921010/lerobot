@@ -463,7 +463,11 @@ class TrainPipelineConfig(HubMixin):
         return ["policy", "reward_model"]
 
     def to_dict(self) -> dict[str, Any]:
-        return draccus.encode(self)
+        config = draccus.encode(self)
+        # Older versions reject unknown dataset fields, even when their value is null.
+        if self.dataset is not None and self.dataset.frame_selection is None:
+            config["dataset"].pop("frame_selection", None)
+        return config
 
     def _save_pretrained(self, save_directory: Path) -> None:
         config = self.to_dict()

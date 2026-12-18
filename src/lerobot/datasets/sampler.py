@@ -19,15 +19,18 @@ from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pyarrow as pa
 import torch
 
-from lerobot.configs import FrameSelectionConfig
 from lerobot.utils.constants import ACTION
 
 from .feature_utils import get_delta_indices
 from .storage import DEFAULT_STORAGE_FORMAT
 
 if TYPE_CHECKING:
+    from lerobot.configs import FrameSelectionConfig
+    from lerobot.configs.train import TrainPipelineConfig
+
     from .lerobot_dataset import LeRobotDataset
 
 logger = logging.getLogger(__name__)
@@ -46,13 +49,29 @@ def _action_anchors(selected: np.ndarray, offsets: list[int]) -> np.ndarray:
     return valid & has_action
 
 
-def resolve_frame_masks(
+def _intervention_column(dataset: "LeRobotDataset") -> pa.ChunkedArray:
+    """Keep labels in Arrow and unpack only the episode being processed."""
+    if dataset.meta.storage_format != DEFAULT_STORAGE_FORMAT:
+        raise ValueError("intervention_only requires the default LeRobot Parquet storage format.")
+    table = dataset.hf_dataset.data
+    if "intervention" not in table.column_names:
+        raise ValueError("intervention_only requires an 'intervention' column.")
+    column = table.column("intervention")
+    if column.null_count or not pa.types.is_boolean(column.type):
+        raise ValueError("The 'intervention' column must contain non-null boolean values.")
+    return column
+
+
+def _selected_ranges(
     dataset: "LeRobotDataset",
-    selection: FrameSelectionConfig,
-    rename_map: dict[str, str],
-    action_target_delta_indices: list[int] | None = None,
-) -> dict[int, np.ndarray]:
-    """Build episode-local masks. By default all actions read by the dataset are training targets."""
+    selection: "FrameSelectionConfig",
+    offsets: list[int] | None,
+    drop_first: int,
+    drop_last: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return contiguous runs of valid anchors as absolute, half-open frame ranges."""
+    if drop_first < 0 or drop_last < 0:
+        raise ValueError("Frame drops must be non-negative.")
     starts = np.asarray(dataset.meta.episodes["dataset_from_index"])
     lengths = np.asarray(dataset.meta.episodes["dataset_to_index"]) - starts
     ranges: dict[int, list[tuple[int, int]]] = {}
@@ -61,42 +80,31 @@ def resolve_frame_masks(
             raise ValueError(f"frame_selection range {(episode, start, stop)} is outside the dataset.")
         ranges.setdefault(episode, []).append((start, stop))
 
-    interventions = None
-    if selection.intervention_only:
-        if dataset.meta.storage_format != DEFAULT_STORAGE_FORMAT:
-            raise ValueError("intervention_only requires the default LeRobot Parquet storage format.")
-        table = dataset.hf_dataset.data
-        if "intervention" not in table.column_names:
-            raise ValueError("intervention_only requires an 'intervention' column.")
-        interventions = table.column("intervention").to_numpy()
-        if interventions.dtype != np.bool_:
-            raise ValueError("The 'intervention' column must contain non-null boolean values.")
-
-    offsets = None
-    if selection.mode == "actions":
-        action_key = next((key for key in dataset.features if rename_map.get(key, key) == ACTION), None)
-        if action_key is None:
-            raise ValueError("frame_selection.mode='actions' requires an action feature.")
-        offsets = action_target_delta_indices
-        if offsets is None:
-            offsets = get_delta_indices(dataset.delta_timestamps or {}, dataset.fps).get(action_key, [0])
-
-    masks = {}
+    interventions = _intervention_column(dataset) if selection.intervention_only else None
     mapping = dataset.absolute_to_relative_idx
-    for episode in dataset.episodes if dataset.episodes is not None else range(len(starts)):
+    runs = []
+    episodes = range(len(starts)) if dataset.episodes is None else sorted(set(dataset.episodes))
+    for episode in episodes:
         if ranges and episode not in ranges:
             continue
-        length = lengths[episode]
-        selected = np.full(length, not ranges, dtype=bool)
+        first, length = int(starts[episode]), int(lengths[episode])
+        selected: np.ndarray = np.full(length, not ranges, dtype=bool)
         for start, stop in ranges.get(episode, []):
             selected[start:stop] = True
         if interventions is not None:
-            first = int(starts[episode])
-            if mapping is not None:
-                first = mapping[first]
-            selected &= interventions[first : first + length]
-        masks[episode] = _action_anchors(selected, offsets) if offsets is not None else selected
-    return masks
+            row = mapping[first] if mapping is not None else first
+            selected &= interventions.slice(row, length).to_numpy()
+        if offsets is not None:
+            selected = _action_anchors(selected, offsets)
+        # Only trim the original episode boundaries, not each selected run.
+        selected = selected[drop_first : max(0, length - drop_last)]
+        edges = np.flatnonzero(np.diff(selected, prepend=False, append=False))
+        if edges.size:
+            runs.append(edges.reshape(-1, 2) + first + drop_first)
+    if not runs:
+        raise ValueError("No valid training samples remain after frame selection.")
+    boundaries = np.concatenate(runs)
+    return boundaries[:, 0], boundaries[:, 1]
 
 
 class EpisodeAwareSampler:
@@ -122,15 +130,14 @@ class EpisodeAwareSampler:
 
     def __init__(
         self,
-        dataset_from_indices: list[int],
-        dataset_to_indices: list[int],
+        dataset_from_indices: list[int] | np.ndarray,
+        dataset_to_indices: list[int] | np.ndarray,
         episode_indices_to_use: list | None = None,
         drop_n_first_frames: int = 0,
         drop_n_last_frames: int = 0,
         shuffle: bool = False,
         seed: int = 0,
         absolute_to_relative_idx: Mapping[int, int] | None = None,
-        frame_masks: Mapping[int, np.ndarray] | None = None,
     ):
         """
         Args:
@@ -141,8 +148,6 @@ class EpisodeAwareSampler:
             drop_n_last_frames: Frames to drop from the end of each episode.
             shuffle: Whether to shuffle the indices.
             seed: Seed the permutation is derived from (together with the epoch).
-            frame_masks: Boolean masks of allowed anchors by original episode index.
-                When provided, episodes absent from the mapping are skipped.
         """
         if drop_n_first_frames < 0:
             raise ValueError(f"drop_n_first_frames must be >= 0, got {drop_n_first_frames}")
@@ -180,32 +185,47 @@ class EpisodeAwareSampler:
                 "All episodes were either filtered out or had too few frames."
             )
 
-        if frame_masks is None:
-            self._starts = starts[used]
-            self._cum_lengths = np.cumsum(lengths[used])
-        else:
-            runs = []
-            for episode in np.flatnonzero(used):
-                if episode not in frame_masks:
-                    continue
-                mask = frame_masks[episode]
-                if mask.dtype != np.bool_ or mask.shape != (to_indices[episode] - from_indices[episode],):
-                    raise ValueError(f"Expected a boolean mask matching the length of episode {episode}.")
-                # Trim only the original episode boundaries, never each selected run.
-                mask = mask[drop_n_first_frames : drop_n_first_frames + lengths[episode]]
-                edges = np.flatnonzero(np.diff(mask, prepend=False, append=False))
-                if edges.size:
-                    runs.append(edges.reshape(-1, 2) + starts[episode])
-            if not runs:
-                raise ValueError("No valid training samples remain after frame selection.")
-            self._starts, stops = np.concatenate(runs).T
-            self._cum_lengths = np.cumsum(stops - self._starts)
+        self._starts = starts[used]
+        self._cum_lengths = np.cumsum(lengths[used])
         self._num_frames = int(self._cum_lengths[-1])
         self.shuffle = shuffle
         self.seed = seed
         self._epoch = 0
         self._start_index = 0
         self._absolute_to_relative = absolute_to_relative_idx
+
+    @classmethod
+    def for_training(cls, dataset: "LeRobotDataset", cfg: "TrainPipelineConfig") -> "EpisodeAwareSampler":
+        """Sample shuffled training frames, optionally restricting the original episode boundaries."""
+        policy = cfg.trainable_config
+        first = getattr(policy, "drop_n_first_frames", 0)
+        last = getattr(policy, "drop_n_last_frames", 0)
+        seed = cfg.seed if cfg.seed is not None else 0
+        mapping = dataset.absolute_to_relative_idx
+        selection = getattr(cfg.dataset, "frame_selection", None)
+        if selection is None:
+            return cls(
+                dataset.meta.episodes["dataset_from_index"],
+                dataset.meta.episodes["dataset_to_index"],
+                episode_indices_to_use=dataset.episodes,
+                drop_n_first_frames=first,
+                drop_n_last_frames=last,
+                shuffle=True,
+                seed=seed,
+                absolute_to_relative_idx=mapping,
+            )
+
+        offsets = None
+        if selection.mode == "actions":
+            key = next((k for k in dataset.features if cfg.rename_map.get(k, k) == ACTION), None)
+            if key is None:
+                raise ValueError("frame_selection.mode='actions' requires an action feature.")
+            # Flux3 reads extra commands for context. Otherwise use the dataset's actual action window.
+            offsets = getattr(policy, "action_target_delta_indices", None)
+            if offsets is None:
+                offsets = get_delta_indices(dataset.delta_timestamps or {}, dataset.fps).get(key, [0])
+        starts, stops = _selected_ranges(dataset, selection, offsets, first, last)
+        return cls(starts, stops, shuffle=True, seed=seed, absolute_to_relative_idx=mapping)
 
     @property
     def indices(self) -> list[int]:
