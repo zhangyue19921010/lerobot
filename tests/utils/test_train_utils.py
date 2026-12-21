@@ -199,6 +199,7 @@ def test_dataloaders_filter_boundaries_without_consuming_policy_rng(
     class Dataset(torch.utils.data.Dataset):
         episodes = [0]
         absolute_to_relative_idx = None
+        frame_segments = None
         meta = SimpleNamespace(
             episodes={"dataset_from_index": [0], "dataset_to_index": [frames]},
             has_language_columns=False,

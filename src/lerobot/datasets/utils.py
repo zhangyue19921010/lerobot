@@ -13,12 +13,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import bisect
 import contextlib
 import dataclasses
 import importlib.resources
 import json
 import logging
-from collections.abc import Sequence
+import operator
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -147,6 +149,88 @@ def resolve_episode_indices(
         )
     excluded = {episode for episode in excluded if 0 <= episode < total_episodes}
     return [episode for episode in candidates if episode not in excluded]
+
+
+def _merge_windows(windows: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sorted, disjoint union of ``[start, end)`` windows."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(windows):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def resolve_frame_segments(
+    episode_from: Sequence[int],
+    episode_to: Sequence[int],
+    frame_ranges: Mapping[int, Sequence[Sequence[int]]] | None = None,
+    exclude_frame_ranges: Mapping[int, Sequence[Sequence[int]]] | None = None,
+    episodes: Sequence[int] | None = None,
+) -> dict[int, list[tuple[int, int]]] | None:
+    """Map each filtered episode in ``episodes`` to its absolute, disjoint ``[start, end)`` segments.
+
+    Windows are episode-local; exclusions win. Unlisted episodes are left out (whole episode kept),
+    an empty list means the whole episode is excluded. Returns None when neither filter is given.
+    """
+    if not frame_ranges and not exclude_frame_ranges:
+        return None
+    episode_from = np.asarray(episode_from, dtype=np.int64)
+    episode_to = np.asarray(episode_to, dtype=np.int64)
+    total_episodes = len(episode_from)
+    selected = None if episodes is None else set(episodes)
+
+    def validate(
+        ranges: Mapping[int, Sequence[Sequence[int]]] | None, name: str
+    ) -> dict[int, list[tuple[int, int]]]:
+        windows: dict[int, list[tuple[int, int]]] = {}
+        for ep_idx, ep_windows in (ranges or {}).items():
+            if not 0 <= ep_idx < total_episodes:
+                raise ValueError(
+                    f"{name} names episode {ep_idx}, but the dataset has {total_episodes} episodes."
+                )
+            length = int(episode_to[ep_idx]) - int(episode_from[ep_idx])
+            resolved = []
+            for window in ep_windows:
+                if len(window) != 2 or not 0 <= int(window[0]) < int(window[1]) <= length:
+                    raise ValueError(
+                        f"{name}[{ep_idx}] window {list(window)} must satisfy 0 <= start < end <= {length} "
+                        "(frame numbers are episode-local)."
+                    )
+                resolved.append((int(window[0]), int(window[1])))
+            if selected is None or ep_idx in selected:
+                windows[ep_idx] = _merge_windows(resolved)
+        return windows
+
+    included = validate(frame_ranges, "frame_ranges")
+    excluded = validate(exclude_frame_ranges, "exclude_frame_ranges")
+    segments: dict[int, list[tuple[int, int]]] = {}
+    for ep_idx in sorted(included.keys() | excluded.keys()):
+        ep_start = int(episode_from[ep_idx])
+        kept = included.get(ep_idx, [(0, int(episode_to[ep_idx]) - ep_start)])
+        for ex_start, ex_end in excluded.get(ep_idx, []):
+            kept = [
+                piece
+                for start, end in kept
+                for piece in ((start, min(end, ex_start)), (max(start, ex_end), end))
+                if piece[0] < piece[1]
+            ]
+        segments[ep_idx] = [(ep_start + start, ep_start + end) for start, end in kept]
+    return segments
+
+
+def frame_segment_bounds(
+    frame_segments: Mapping[int, Sequence[tuple[int, int]]] | None, ep_idx: int, abs_idx: int
+) -> tuple[int, int] | None:
+    """Segment of episode ``ep_idx`` holding frame ``abs_idx``, or None (caller uses episode bounds)."""
+    segments = frame_segments.get(ep_idx) if frame_segments else None
+    if not segments:
+        return None
+    pos = bisect.bisect_right(segments, abs_idx, key=operator.itemgetter(0)) - 1
+    if pos >= 0 and abs_idx < segments[pos][1]:
+        return segments[pos]
+    return None
 
 
 def delta_window(

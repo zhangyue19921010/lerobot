@@ -16,7 +16,7 @@
 """Private reader component for LeRobotDataset. Handles random-access reading (HF dataset, delta indices, video decoding)."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -36,7 +36,13 @@ from .io_utils import (
     hf_transform_to_torch,
     load_nested_dataset,
 )
-from .utils import delta_window, resolve_episode_indices, shift_timestamps, task_name
+from .utils import (
+    delta_window,
+    frame_segment_bounds,
+    resolve_episode_indices,
+    shift_timestamps,
+    task_name,
+)
 from .video_utils import (
     apply_rgb_transforms,
     convert_image_depth_units,
@@ -126,6 +132,7 @@ class DatasetReader(BaseDatasetReader):
         image_transforms: Callable | None,
         return_uint8: bool = False,
         depth_output_unit: str = DEFAULT_DEPTH_UNIT,
+        frame_segments: Mapping[int, Sequence[tuple[int, int]]] | None = None,
     ):
         """Initialize the reader with metadata, filtering, and transform config.
 
@@ -147,10 +154,13 @@ class DatasetReader(BaseDatasetReader):
                 instead of normalized float32.
             depth_output_unit: Physical unit depth maps are dequantized to
                 (``"m"`` or ``"mm"``). Defaults to ``"mm"``.
+            frame_segments: Per-episode absolute ``[start, end)`` segments at which temporal
+                windows pad instead of the episode bounds (see ``LeRobotDataset.frame_segments``).
         """
         self._meta = meta
         self.root = root
         self.episodes = resolve_episode_indices(episodes, meta.total_episodes)
+        self._frame_segments = frame_segments
         self._tolerance_s = tolerance_s
         self._video_backend = video_backend
         self.set_image_transforms(image_transforms)
@@ -301,14 +311,14 @@ class DatasetReader(BaseDatasetReader):
         if self.delta_indices is None:
             raise RuntimeError("Query indices require delta_timestamps, but the reader has none.")
         ep = self._meta.episodes[ep_idx]
-        ep_start = ep["dataset_from_index"]
-        ep_end = ep["dataset_to_index"]
+        start, end = frame_segment_bounds(self._frame_segments, ep_idx, abs_idx) or (
+            ep["dataset_from_index"],
+            ep["dataset_to_index"],
+        )
         query_indices: dict[str, list[int]] = {}
         padding: dict[str, torch.Tensor] = {}
         for key, delta_idx in self.delta_indices.items():
-            query_indices[key], padding[f"{PAD_TIME}.{key}"] = delta_window(
-                abs_idx, delta_idx, ep_start, ep_end
-            )
+            query_indices[key], padding[f"{PAD_TIME}.{key}"] = delta_window(abs_idx, delta_idx, start, end)
         return query_indices, padding
 
     def _to_relative(self, indices: list[int]) -> list[int]:

@@ -15,7 +15,7 @@
 # limitations under the License.
 import contextlib
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
@@ -42,6 +42,7 @@ from .storage import (
 from .utils import (
     SCORES_DIR,
     create_lerobot_dataset_card,
+    resolve_frame_segments,
 )
 from .video_utils import StreamingVideoEncoder
 
@@ -76,6 +77,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
         video_decoder_cache_size: int | None = None,
         storage_options: dict[str, str] | None = None,
         subfolder: str | None = None,
+        frame_ranges: Mapping[int, Sequence[Sequence[int]]] | None = None,
+        exclude_frame_ranges: Mapping[int, Sequence[Sequence[int]]] | None = None,
     ):
         """
         2 modes are available for instantiating this class, depending on 2 different use cases:
@@ -230,6 +233,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 repositories that hold several datasets. ``root`` is then the local copy of the repository
                 and the dataset lives in ``root/subfolder``. Only this folder of the repository is
                 downloaded. Supported for the default storage format only. Defaults to None.
+            frame_ranges (Mapping[int, Sequence[Sequence[int]]] | None, optional): Frames to train on
+                per episode, ``{episode_index: [[start, end), ...]}`` with episode-local frame numbers.
+                Exposed as :attr:`frame_segments`; temporal windows pad at segment bounds like at
+                episode bounds. Defaults to None.
+            exclude_frame_ranges (Mapping[int, Sequence[Sequence[int]]] | None, optional): Frames to
+                drop, same format, applied on top of ``frame_ranges``. Defaults to None.
 
         Note:
             Write-mode parameters (``streaming_encoding``, ``batch_encoding_size``) passed to
@@ -307,6 +316,17 @@ class LeRobotDataset(torch.utils.data.Dataset):
             logger.info(f"The episode filter matched {len(resolved)} episode(s).")
             episodes = resolved
         self.episodes = episodes
+        self.frame_segments: dict[int, list[tuple[int, int]]] | None = None
+        if frame_ranges or exclude_frame_ranges:
+            if self.meta.episodes is None:
+                raise ValueError("frame_ranges and exclude_frame_ranges require a dataset with episodes.")
+            self.frame_segments = resolve_frame_segments(
+                self.meta.episodes["dataset_from_index"],
+                self.meta.episodes["dataset_to_index"],
+                frame_ranges,
+                exclude_frame_ranges,
+                episodes=episodes,
+            )
 
         if self._storage_root is not None and self.meta.storage_format == DEFAULT_STORAGE_FORMAT:
             raise ValueError(
@@ -336,6 +356,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 reader_kwargs["video_decoder_cache_size"] = video_decoder_cache_size
             if storage_options:
                 reader_kwargs["storage_options"] = storage_options
+            if self.frame_segments:
+                reader_kwargs["frame_segments"] = self.frame_segments
             self.reader = make_dataset_reader(self.meta.storage_format, **reader_kwargs)
             self.episodes = self.reader.episodes
             self.writer = None
@@ -360,6 +382,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             image_transforms=image_transforms,
             return_uint8=return_uint8,
             depth_output_unit=depth_output_unit,
+            frame_segments=self.frame_segments,
         )
         self.reader = reader
 
@@ -447,6 +470,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 image_transforms=self.image_transforms,
                 return_uint8=self._return_uint8,
                 depth_output_unit=self._depth_output_unit,
+                frame_segments=self.frame_segments,
             )
         return self.reader
 
@@ -909,6 +933,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.image_transforms = None
         obj.delta_timestamps = None
         obj.episodes = None
+        obj.frame_segments = None
         obj._video_backend = video_backend if video_backend is not None else get_safe_default_video_backend()
         obj._return_uint8 = False
         obj._depth_output_unit = DEFAULT_DEPTH_UNIT
@@ -1027,6 +1052,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.image_transforms = None
         obj.delta_timestamps = None
         obj.episodes = None
+        obj.frame_segments = None
         obj._video_backend = video_backend if video_backend else get_safe_default_video_backend()
         obj._return_uint8 = False
         obj._depth_output_unit = DEFAULT_DEPTH_UNIT

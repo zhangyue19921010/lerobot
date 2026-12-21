@@ -50,6 +50,10 @@ class DatasetConfig:
     episodes: list[int] | None = None
     # Episode indices to drop (e.g. corrupt or heterogeneous ones). Applied on top of `episodes`.
     exclude_episodes: list[int] | None = None
+    # Frames to train on / drop per episode: {episode_index: [[start, end), ...]}, episode-local frame
+    # numbers from 0. Unlisted episodes keep all frames; exclusions win.
+    frame_ranges: dict[int, list[list[int]]] | None = None
+    exclude_frame_ranges: dict[int, list[list[int]]] | None = None
     image_transforms: ImageTransformsConfig = field(default_factory=ImageTransformsConfig)
     revision: str | None = None
     use_imagenet_stats: bool = True
@@ -94,6 +98,11 @@ class DatasetConfig:
         validate_dataset_subfolder(self.subfolder)
         if self.streaming and self.storage_options is not None:
             raise ValueError("dataset.storage_options is not supported with dataset.streaming=true.")
+        if self.streaming and (self.frame_ranges or self.exclude_frame_ranges):
+            raise ValueError(
+                "dataset.frame_ranges and dataset.exclude_frame_ranges are not supported with "
+                "dataset.streaming=true."
+            )
         if self.storage_options and any(key.lower() == "revision" for key in self.storage_options):
             raise ValueError(
                 "dataset.storage_options must not contain 'revision'; use dataset.revision instead."

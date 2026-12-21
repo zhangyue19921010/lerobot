@@ -15,7 +15,7 @@
 # limitations under the License.
 import logging
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -36,6 +36,9 @@ class EpisodeAwareSampler:
     continuing from the saved offset. Each call to `__iter__` advances the epoch. During a
     resumed epoch, `__len__` still reports the full length.
 
+    With `frame_segments` (see `LeRobotDataset.frame_segments`) each segment is sampled like an
+    episode of its own.
+
     Epoch advancement: `__iter__` eagerly advances the epoch, and `set_epoch` / `load_state_dict`
     set it explicitly. Within a single run callers should rely on exactly one of these mechanisms,
     not both: advancing the epoch by hand *and* letting `__iter__` auto-advance over the same
@@ -54,6 +57,7 @@ class EpisodeAwareSampler:
         shuffle: bool = False,
         seed: int = 0,
         absolute_to_relative_idx: Mapping[int, int] | None = None,
+        frame_segments: Mapping[int, Sequence[tuple[int, int]]] | None = None,
     ):
         """
         Args:
@@ -64,6 +68,8 @@ class EpisodeAwareSampler:
             drop_n_last_frames: Frames to drop from the end of each episode.
             shuffle: Whether to shuffle the indices.
             seed: Seed the permutation is derived from (together with the epoch).
+            frame_segments: Absolute `[start, end)` segments replacing the full range of the
+                listed episodes; an empty list drops the episode.
         """
         if drop_n_first_frames < 0:
             raise ValueError(f"drop_n_first_frames must be >= 0, got {drop_n_first_frames}")
@@ -83,26 +89,45 @@ class EpisodeAwareSampler:
             used = np.zeros(len(from_indices), dtype=bool)
             used[np.asarray(episode_indices_to_use, dtype=np.int64)] = True
 
-        starts = from_indices + drop_n_first_frames
-        lengths = to_indices - drop_n_last_frames - starts
-        for episode_idx in np.flatnonzero(used & (lengths <= 0)):
+        owners = np.flatnonzero(used)
+        starts, ends = from_indices[owners], to_indices[owners]
+        if frame_segments:
+            filtered = np.isin(owners, np.fromiter(frame_segments, dtype=np.int64))
+            segments = [
+                (ep, start, end) for ep in owners[filtered].tolist() for start, end in frame_segments[ep]
+            ]
+            columns = [np.array(column, dtype=np.int64) for column in zip(*segments, strict=True)] or [
+                np.empty(0, dtype=np.int64)
+            ] * 3
+            owners = np.concatenate([owners[~filtered], columns[0]])
+            starts = np.concatenate([starts[~filtered], columns[1]])
+            ends = np.concatenate([ends[~filtered], columns[2]])
+            order = np.argsort(starts, kind="stable")
+            owners, starts, ends = owners[order], starts[order], ends[order]
+
+        kept_lengths = ends - starts - drop_n_first_frames - drop_n_last_frames
+        for pos in np.flatnonzero(kept_lengths <= 0):
             logger.warning(
-                "Episode %d has %d frames but drop_n_first_frames=%d and "
-                "drop_n_last_frames=%d removes all frames. Skipping.",
-                episode_idx,
-                to_indices[episode_idx] - from_indices[episode_idx],
+                "Episode %d frames [%d, %d) are all removed by drop_n_first_frames=%d and "
+                "drop_n_last_frames=%d. Skipping.",
+                owners[pos],
+                starts[pos],
+                ends[pos],
                 drop_n_first_frames,
                 drop_n_last_frames,
             )
-        used &= lengths > 0
-        if not used.any():
+        keep = kept_lengths > 0
+        if not keep.any():
+            filters = "drop_n_first_frames and drop_n_last_frames"
+            if frame_segments:
+                filters += " on the frame_ranges / exclude_frame_ranges segments"
             raise ValueError(
-                "No valid frames remain after applying drop_n_first_frames and drop_n_last_frames. "
+                f"No valid frames remain after applying {filters}. "
                 "All episodes were either filtered out or had too few frames."
             )
 
-        self._starts = starts[used]
-        self._cum_lengths = np.cumsum(lengths[used])
+        self._starts = starts[keep] + drop_n_first_frames
+        self._cum_lengths = np.cumsum(kept_lengths[keep])
         self._num_frames = int(self._cum_lengths[-1])
         self.shuffle = shuffle
         self.seed = seed

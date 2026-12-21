@@ -173,6 +173,8 @@ def make_dataset(cfg: "TrainPipelineConfig") -> LeRobotDataset | StreamingLeRobo
                 video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
                 storage_options=cfg.dataset.storage_options,
                 subfolder=cfg.dataset.subfolder,
+                frame_ranges=cfg.dataset.frame_ranges,
+                exclude_frame_ranges=cfg.dataset.exclude_frame_ranges,
             )
         else:
             dataset = StreamingLeRobotDataset(
@@ -291,6 +293,8 @@ def make_train_eval_datasets(
         video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
         storage_options=cfg.dataset.storage_options,
         subfolder=cfg.dataset.subfolder,
+        frame_ranges=cfg.dataset.frame_ranges,
+        exclude_frame_ranges=cfg.dataset.exclude_frame_ranges,
     )
 
     eval_dataset = LeRobotDataset(
@@ -308,6 +312,8 @@ def make_train_eval_datasets(
         video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
         storage_options=cfg.dataset.storage_options,
         subfolder=cfg.dataset.subfolder,
+        frame_ranges=cfg.dataset.frame_ranges,
+        exclude_frame_ranges=cfg.dataset.exclude_frame_ranges,
     )
 
     if cfg.dataset.use_imagenet_stats:

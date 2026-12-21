@@ -75,7 +75,7 @@ from .lance_utils import (  # noqa: F401
     resolve_lance_root,
     to_lance_column,
 )
-from .utils import resolve_episode_indices
+from .utils import frame_segment_bounds, resolve_episode_indices
 from .video_utils import FrameTimestampError, decode_video_frames_pyav
 
 # Per-call limits for multi-sample RGB decoding within each DataLoader worker.
@@ -201,6 +201,8 @@ class LanceDatasetReader(BaseDatasetReader):
             bounded by a 2 GiB per-worker byte budget). Each cached decoder costs a few MB, so
             on datasets with more video files than this, RAM grows with the cache times the
             number of workers.
+        frame_segments: Per-episode absolute ``[start, end)`` segments at which temporal windows
+            pad instead of the episode bounds (see ``LeRobotDataset.frame_segments``).
     """
 
     def __init__(
@@ -217,11 +219,13 @@ class LanceDatasetReader(BaseDatasetReader):
         storage_options: dict[str, str] | None = None,
         video_decoder_cache_size: int | None = None,
         token: str | bool | None = None,
+        frame_segments: Mapping[int, Sequence[tuple[int, int]]] | None = None,
     ):
         require_package("lancedb", extra="lancedb")
         self.meta = meta
         self.repo_id = meta.repo_id
         self.tolerance_s = tolerance_s
+        self._frame_segments = frame_segments
         self._storage_options = dict(storage_options) if storage_options is not None else None
         self._token = token
 
@@ -475,7 +479,9 @@ class LanceDatasetReader(BaseDatasetReader):
         for idx in indices:
             abs_idx = self._resolve_abs_idx(idx)
             ep_idx = self._episode_index_for_abs_idx(abs_idx)
-            start, end = self._episode_bounds(ep_idx)
+            start, end = frame_segment_bounds(self._frame_segments, ep_idx, abs_idx) or self._episode_bounds(
+                ep_idx
+            )
             plan: _SamplePlan = {
                 "abs_idx": abs_idx,
                 "ep_idx": ep_idx,

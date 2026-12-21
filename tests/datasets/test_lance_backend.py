@@ -839,6 +839,33 @@ def test_default_storage_rejects_storage_options(dataset_roots):
     assert len(LeRobotDataset(DUMMY_REPO_ID, root=src_root, storage_options={})) == 90
 
 
+def test_frame_segments_pad_like_upstream(dataset_roots):
+    """Temporal windows clamp and pad at frame-segment bounds, identically to the default reader."""
+    src_root, lance_root = dataset_roots
+    fps = LeRobotDatasetMetadata(DUMMY_REPO_ID, root=src_root).fps
+    kwargs = {
+        "delta_timestamps": {"state": [-1 / fps, 0.0], "action": [0.0, 1 / fps, 2 / fps]},
+        "frame_ranges": {1: [[5, 20]]},
+        "exclude_frame_ranges": {1: [[10, 12]]},
+    }
+    upstream = LeRobotDataset(DUMMY_REPO_ID, root=src_root, **kwargs)
+    lance_ds = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, **kwargs)
+    assert isinstance(lance_ds.reader, LanceDatasetReader)
+    ep1 = int(upstream.meta.episodes[1]["dataset_from_index"])
+    assert (
+        lance_ds.frame_segments == upstream.frame_segments == {1: [(ep1 + 5, ep1 + 10), (ep1 + 12, ep1 + 20)]}
+    )
+
+    # Segment ends, segment starts, an excluded frame and an unfiltered episode.
+    seg_end, seg_start = ep1 + 9, ep1 + 12
+    for idx in [seg_end, seg_start, ep1 + 19, ep1 + 11, 3]:
+        assert_items_equal(lance_ds[idx], upstream[idx])
+    assert lance_ds[seg_end]["pad.time.action"].tolist() == [False, True, True]
+    assert lance_ds[seg_start]["pad.time.state"].tolist() == [True, False]
+    for idx, item in zip([seg_end, seg_start], lance_ds.__getitems__([seg_end, seg_start]), strict=True):
+        assert_items_equal(item, lance_ds[idx])
+
+
 def test_pickle_and_dataloader(dataset_roots):
     _, lance_root = dataset_roots
     lance_ds = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, episodes=[2, 0, 2])

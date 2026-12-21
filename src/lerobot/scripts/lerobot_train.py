@@ -362,6 +362,7 @@ def make_dataloaders(
             shuffle=True,
             seed=cfg.seed if cfg.seed is not None else 0,
             absolute_to_relative_idx=dataset.absolute_to_relative_idx,
+            frame_segments=dataset.frame_segments,
         )
         if cfg.resume and step > 0:
             if cfg.checkpoint_path is None:
@@ -477,15 +478,18 @@ def make_dataloaders(
         valid_frames = None
         drop_n_first_frames = getattr(active_cfg, "drop_n_first_frames", 0)
         drop_n_last_frames = getattr(active_cfg, "drop_n_last_frames", 0)
-        if not cfg.dataset.streaming and (drop_n_first_frames or drop_n_last_frames):
+        if not cfg.dataset.streaming and (
+            drop_n_first_frames or drop_n_last_frames or eval_dataset.frame_segments
+        ):
             valid_frames = list(
                 EpisodeAwareSampler(
                     eval_dataset.meta.episodes["dataset_from_index"],
                     eval_dataset.meta.episodes["dataset_to_index"],
                     episode_indices_to_use=eval_dataset.episodes,
-                    drop_n_first_frames=getattr(active_cfg, "drop_n_first_frames", 0),
-                    drop_n_last_frames=getattr(active_cfg, "drop_n_last_frames", 0),
+                    drop_n_first_frames=drop_n_first_frames,
+                    drop_n_last_frames=drop_n_last_frames,
                     absolute_to_relative_idx=eval_dataset.absolute_to_relative_idx,
+                    frame_segments=eval_dataset.frame_segments,
                 )
             )
             eval_ds = torch.utils.data.Subset(eval_dataset, valid_frames)
@@ -721,6 +725,8 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     dataloader, eval_dataloader = make_dataloaders(cfg, dataset, eval_dataset, step, parallel_dims)
     train_sampler = dataloader.sampler  # accelerator.prepare reuses this sampler object
+    # Frames the sampler yields (after frame filters and drop_n_*); streaming has no such sampler.
+    num_frames = len(train_sampler) if isinstance(train_sampler, EpisodeAwareSampler) else dataset.num_frames
 
     # --- prepare & resume phase 2 ---------------------------------------------------------------
     # The FSDP wrap-unit class names resolve right before prepare: user override, else the
@@ -782,7 +788,7 @@ def train(cfg: TrainPipelineConfig) -> None:
                 env_cfg=cfg.env, policy_cfg=cfg.policy
             )
         logging.info(f"{cfg.steps=} ({format_big_number(cfg.steps)})")
-        logging.info(f"{dataset.num_frames=} ({format_big_number(dataset.num_frames)})")
+        logging.info(f"{num_frames=} ({format_big_number(num_frames)})")
         logging.info(f"{dataset.num_episodes=}")
         logging.info(
             f"Effective batch size: {cfg.batch_size} x {parallel_dims.dp_world_size} dp workers "
@@ -822,7 +828,7 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     train_tracker = MetricsTracker(
         cfg.batch_size,
-        dataset.num_frames,
+        num_frames,
         dataset.num_episodes,
         train_metrics,
         initial_step=step,
@@ -998,7 +1004,7 @@ def train(cfg: TrainPipelineConfig) -> None:
                 }
                 eval_tracker = MetricsTracker(
                     cfg.batch_size,
-                    dataset.num_frames,
+                    num_frames,
                     dataset.num_episodes,
                     eval_metrics,
                     initial_step=step,
